@@ -18,10 +18,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 @ApplicationScoped
 public class Ec2ImageCatalog {
@@ -32,26 +34,35 @@ public class Ec2ImageCatalog {
     private static final String EKS_AL2_MAX_K8S_VERSION = "1.32";
 
     private final Path catalogPath;
+    private final Path catalogOverlayPath;
     private volatile Loaded loaded;
 
     @Inject
     public Ec2ImageCatalog(EmulatorConfig config) {
         this.catalogPath = config.services().ec2().imageCatalogPath().filter(path -> !path.isBlank()).map(Path::of).orElse(null);
+        this.catalogOverlayPath = config.services().ec2().imageCatalogOverlayPath().filter(path -> !path.isBlank()).map(Path::of).orElse(null);
     }
 
     public Ec2ImageCatalog() {
         this.catalogPath = null;
+        this.catalogOverlayPath = null;
         // The catalog is parsed lazily on first access rather than at bean
         // construction. Mock mode never reads it, so eager loading would fail
         // EC2 bean creation needlessly when the resource is unavailable.
     }
 
     Ec2ImageCatalog(Path catalogPath) {
+        this(catalogPath, null);
+    }
+
+    Ec2ImageCatalog(Path catalogPath, Path catalogOverlayPath) {
         this.catalogPath = catalogPath;
+        this.catalogOverlayPath = catalogOverlayPath;
     }
 
     Ec2ImageCatalog(Catalog catalog) {
         this.catalogPath = null;
+        this.catalogOverlayPath = null;
         this.loaded = new Loaded(catalog);
     }
 
@@ -92,8 +103,12 @@ public class Ec2ImageCatalog {
             synchronized (this) {
                 result = loaded;
                 if (result == null) {
-                    result = new Loaded(catalogPath == null
-                            ? readResource(CATALOG_RESOURCE_NAME, Catalog.class) : readFile(catalogPath));
+                    Catalog catalog = catalogPath == null
+                            ? readResource(CATALOG_RESOURCE_NAME, Catalog.class) : readFile(catalogPath);
+                    if (catalogOverlayPath != null) {
+                        catalog = merge(catalog, readFile(catalogOverlayPath));
+                    }
+                    result = new Loaded(catalog);
                     loaded = result;
                 }
             }
@@ -116,6 +131,29 @@ public class Ec2ImageCatalog {
             this.imagesByIdOrAlias = indexImages(this.images);
             this.imagesByPublicParameterName = indexPublicParameterNames(this.images);
         }
+    }
+
+    private static Catalog merge(Catalog base, Catalog overlay) {
+        Catalog merged = new Catalog();
+        merged.defaultDockerImage = overlay.defaultDockerImage != null
+                ? overlay.defaultDockerImage : base.defaultDockerImage;
+
+        Map<String, CatalogImage> imagesById = new LinkedHashMap<>();
+        for (CatalogImage image : base.images == null ? List.<CatalogImage>of() : base.images) {
+            if (imagesById.putIfAbsent(image.imageId, image) != null) {
+                throw new IllegalStateException("Duplicate EC2 image catalog id or alias: " + image.imageId);
+            }
+        }
+
+        Set<String> overlayIds = new HashSet<>();
+        for (CatalogImage image : overlay.images == null ? List.<CatalogImage>of() : overlay.images) {
+            if (!overlayIds.add(image.imageId)) {
+                throw new IllegalStateException("Duplicate EC2 image catalog id or alias: " + image.imageId);
+            }
+            imagesById.put(image.imageId, image);
+        }
+        merged.images = List.copyOf(imagesById.values());
+        return merged;
     }
 
     private static Catalog readFile(Path path) {
