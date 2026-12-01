@@ -299,6 +299,24 @@ class DynamoDbServiceTest {
     }
 
     @Test
+    void createTableRejectsSameNameCreatedConcurrently() throws Exception {
+        String region = "eu-west-1";
+        TableDefinition[] winner = new TableDefinition[1];
+        AwsException error = assertThrows(AwsException.class, () -> service.createTable("Users",
+                List.of(new KeySchemaElement("userId", "HASH")),
+                List.of(new AttributeDefinition("userId", "S")),
+                5L, 5L, List.of(), List.of(), List.of(), null, region,
+                () -> {
+                    winner[0] = createUsersTable(region);
+                    service.putItem("Users", item("userId", "u1"), region);
+                }));
+
+        assertEquals("ResourceInUseException", error.getErrorCode());
+        assertEquals(winner[0].getTableId(), service.describeTable("Users", region).getTableId());
+        assertNotNull(service.getItem("Users", mapper.readTree("{\"userId\":{\"S\":\"u1\"}}"), region));
+    }
+
+    @Test
     void createTableRejectsArnInput() {
         AwsException ex = assertThrows(AwsException.class, () ->
                 service.createTable("arn:aws:dynamodb:us-east-1:000000000000:table/Users",
